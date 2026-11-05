@@ -1,0 +1,562 @@
+/* ============================================================
+ * smart-input.js — 一句话智能识别录入
+ *  在收购登记 / 出库登记表单顶部提供一句话输入框，
+ *  自动识别 车号、司机、电话、日期、吨数、单价、货位、发票、买家、运费 等字段
+ * ============================================================ */
+(function (window) {
+  'use strict';
+
+  const LABELS = {
+    plate: '车牌号', truckNo: '车号', driver: '司机', phone: '电话', date: '日期',
+    positionId: '货位', tons: '吨数', price: '单价(元/吨)', amount: '金额(元)',
+    freightPerTon: '运费(元/吨)', freightPayer: '运费承担方', invoice: '发票',
+    buyer: '买家', seller: '售粮人', remark: '备注'
+  };
+
+  const PLATE_RE = /[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领][A-HJ-NP-Z][A-HJ-NP-Z0-9]{4,6}/;
+  const PHONE_RE = /1[3-9]\d{9}/;
+
+  const p2 = (n) => String(n).padStart(2, '0');
+  const num = (s) => { const v = parseFloat(s); return isFinite(v) ? v : null; };
+
+  function shiftDate(iso, days) {
+    const d = new Date(iso + 'T00:00:00');
+    d.setDate(d.getDate() + days);
+    return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+  }
+
+  function parseDate(t, today) {
+    if (/今天|今日/.test(t)) return today;
+    if (/昨天|昨日/.test(t)) return shiftDate(today, -1);
+    if (/前天/.test(t)) return shiftDate(today, -2);
+    const y = today.slice(0, 4);
+    let m = t.match(/(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})/);
+    if (m) return `${m[1]}-${p2(m[2])}-${p2(m[3])}`;
+    m = t.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日?/);
+    if (m && +m[1] >= 1 && +m[1] <= 12 && +m[2] >= 1 && +m[2] <= 31) return `${y}-${p2(m[1])}-${p2(m[2])}`;
+    m = t.match(/(?:^|[^\d])(\d{1,2})[-/](\d{1,2})(?![\d])/);
+    if (m && +m[1] >= 1 && +m[1] <= 12 && +m[2] >= 1 && +m[2] <= 31) return `${y}-${p2(m[1])}-${p2(m[2])}`;
+    return '';
+  }
+
+  function parseTons(t) {
+    let m = t.match(/(\d+(?:\.\d+)?)\s*(?:吨|t\b|T\b)/);
+    if (m) return num(m[1]);
+    m = t.match(/(?:净重|重量|吨数|数量|重)\s*[:：]?\s*(\d+(?:\.\d+)?)/);
+    if (m) return num(m[1]);
+    return null;
+  }
+
+  function parsePrice(t) {
+    let m = t.match(/(?:单价|价格|收购价|销售价|出货价)\s*[:：]?\s*(\d+(?:\.\d+)?)/);
+    if (m) return num(m[1]);
+    m = t.match(/(\d+(?:\.\d+)?)\s*元\s*\/\s*吨/);
+    if (m) return num(m[1]);
+    m = t.match(/(\d+(?:\.\d+)?)\s*\/\s*吨/);
+    if (m) return num(m[1]);
+    return null;
+  }
+
+  function parseAmount(t) {
+    let m = t.match(/(?:金额|总价|合计|一共|共计|总共|货款)\s*[:：]?\s*(\d+(?:\.\d+)?)/);
+    if (m) return num(m[1]);
+    m = t.match(/(\d+(?:\.\d+)?)\s*元(?!\s*\/?\s*吨)(?!\s*\/\s*吨)/);
+    if (m) return num(m[1]);
+    return null;
+  }
+
+  function parseFreightPerTon(t) {
+    // 只认紧跟「运费/运价」的数字，避免把「2680元/吨 运费30」里的 2680 当成运费
+    let m = t.match(/(?:运费|运价)\s*(?:每吨|元\/吨|\/吨)?\s*[:：]?\s*(\d+(?:\.\d+)?)/);
+    if (m) return num(m[1]);
+    m = t.match(/(?:每吨运费|吨运费)\s*[:：]?\s*(\d+(?:\.\d+)?)/);
+    if (m) return num(m[1]);
+    m = t.match(/(\d+(?:\.\d+)?)\s*元\s*\/?\s*吨\s*的?\s*(?:运费|运价)/);
+    if (m) return num(m[1]);
+    return null;
+  }
+
+  // 兜底：句中只有一个「裸数字」且已有吨数时，视为单价（如「28吨 2400」）
+  function parseBarePrice(t, tons) {
+    if (!tons) return null;
+    let s = t.replace(PHONE_RE, ' ').replace(PLATE_RE, ' ')
+      .replace(/\d+(?:\.\d+)?\s*(?:吨|元\s*\/?\s*吨|元|t\b|T\b)/g, ' ')
+      .replace(/(?:运费|运价)\s*(?:每吨|\/吨)?\s*[:：]?\s*\d+(?:\.\d+)?/g, ' ')
+      .replace(/\d{4}\s*[-/年.]\s*\d{1,2}\s*[-/月.]\s*\d{1,2}/g, ' ')
+      .replace(/\d{1,2}\s*月\s*\d{1,2}\s*日?/g, ' ')
+      .replace(/今天|今日|昨天|昨日|前天/g, ' ');
+    const cands = [...s.matchAll(/\d+(?:\.\d+)?/g)]
+      .map((m) => num(m[0]))
+      .filter((v) => v != null && v >= 300 && v <= 20000);
+    return cands.length === 1 ? cands[0] : null;
+  }
+
+  function parseFreightPayer(t) {
+    if (/我付|我方付|我方承担|卖家付|我方|代付/.test(t)) return 'self';
+    if (/对方付|买家付|对方承担|自提|买家承担/.test(t)) return 'peer';
+    return '';
+  }
+
+  function parseInvoice(t) {
+    if (/不要发票|无发票|不需发票|不开发票|免票/.test(t)) return 'no';
+    if (/已开票|已开出发票|票已开/.test(t)) return 'done';
+    if (/要发票|需发票|开票|开发票|带票/.test(t)) return 'pending';
+    return '';
+  }
+
+  function parsePosition(t, positions) {
+    let best = null;
+    positions.forEach((p) => {
+      if (t.indexOf(p.name) !== -1 && (!best || p.name.length > best.name.length)) best = p;
+    });
+    if (best) return best.id;
+    const m = t.match(/(?:货位|仓位|仓库|入仓|存入|存入货位|出仓|出货货位)\s*[:：]?\s*([^\s,，。;；]{1,12})/);
+    if (m) {
+      const kw = m[1].replace(/(仓|库|货位)$/, '');
+      const f = positions.find((p) => p.name.indexOf(kw) !== -1 || kw.indexOf(p.name) !== -1);
+      if (f) return f.id;
+    }
+    return '';
+  }
+
+  function parsePerson(t, kind) {
+    const key = kind === 'inbound' ? '司机|驾驶员' : '司机|驾驶员';
+    let m = t.match(new RegExp('(?:' + key + ')\\s*[:：]?\\s*([^\\s,，。;；\\d]{2,4})'));
+    if (m) return m[1];
+    m = t.match(/([\u4e00-\u9fa5]{2,3})师傅/);
+    if (m) return m[1];
+    return '';
+  }
+
+  const TIME_WORD_RE = /^(?:今天|今日|昨天|昨日|前天|明天|上午|下午|晚上|\d{1,2}月\d{1,2}日?|\d{4}[-/年.]\d{1,2}[-/月.]\d{1,2}|\d{1,2}[-/]\d{1,2})$/;
+  function parseBuyer(t) {
+    let m = t.match(/(?:买家|客户|卖给|售给|销往|发往|发给|送至)\s*[:：]?\s*([^\s,，。;；\d]{2,20})/);
+    if (m) return m[1];
+    // 无关键词时取第一个「像名称」的片段：排除时间词、车牌、纯数字、带单位的数量
+    for (const seg of t.split(/[，,；;、\s]/)) {
+      const s = seg.trim();
+      if (!s || s.length < 2 || s.length > 20) continue;
+      if (TIME_WORD_RE.test(s) || PLATE_RE.test(s)) continue;
+      if (/^\d/.test(s) || /吨|元|付|发票|运费|运价|仓|库|货位|备注|说明|师傅|司机/.test(s)) continue;
+      return s;
+    }
+    return '';
+  }
+
+  function parseSeller(t) {
+    const m = t.match(/(?:售粮人|卖家|农户|供应商|来源)\s*[:：]?\s*([^\s,，。;；\d]{2,20})/);
+    return m ? m[1] : '';
+  }
+
+  function parseRemark(t) {
+    const m = t.match(/(?:备注|说明|注意|补充)\s*[:：]?\s*(.+)$/);
+    return m ? m[1].trim() : '';
+  }
+
+  /* ---------- 表格型数据（从 Excel / 网页表格复制的纯数据行） ----------
+   * 典型：吉DC0715  63650  15400  48.25  2140
+   *       = 车牌 / 毛重kg / 皮重kg / 净重吨 / 单价元每吨
+   * 也支持：吉DC0715  48.25  2140       （吨数 / 单价）
+   *        吉DC0715  48.25  2140  103255（吨数 / 单价 / 金额）
+   */
+  function splitLines(t) {
+    return String(t || '').split(/\r?\n+/).map((s) => s.trim()).filter(Boolean);
+  }
+  function rowLooksTabular(line) {
+    const nums = line.match(/\d+(?:\.\d+)?/g) || [];
+    if (nums.length < 2) return false;
+    return /\t/.test(line) || /[，,]/.test(line) || /\s{2,}/.test(line) || !!line.match(PLATE_RE);
+  }
+  // 从一串数字里定出 吨数 / 单价（可带毛重、皮重、金额）
+  function pickTonPrice(nums) {
+    // 1) 毛重 - 皮重 = 净重×1000：如 63650 15400 48.25 2140
+    if (nums.length >= 4) {
+      for (let a = 0; a < nums.length; a++) {
+        for (let b = 0; b < nums.length; b++) {
+          if (a === b) continue;
+          const diff = (nums[a] - nums[b]) / 1000;
+          if (!(diff > 0.1 && diff < 300)) continue;
+          const cIdx = nums.findIndex((v, i) => i !== a && i !== b && Math.abs(v - diff) <= Math.max(0.05, diff * 0.002));
+          if (cIdx === -1) continue;
+          const rest = nums.filter((v, i) => i !== a && i !== b && i !== cIdx);
+          const price = rest.filter((v) => v >= 300 && v <= 20000).sort((x, y) => x - y)[0];
+          if (price != null) return { tons: Math.round(diff * 1000) / 1000, price, gross: nums[a], tare: nums[b] };
+        }
+      }
+    }
+    // 2) 吨数 × 单价 ≈ 金额：如 48.25 2140 103255
+    for (let i = 0; i < nums.length; i++) {
+      for (let j = 0; j < nums.length; j++) {
+        if (i === j) continue;
+        const t = nums[i], p = nums[j];
+        if (!(t > 0 && t < 300) || !(p >= 300 && p <= 20000)) continue;
+        const prod = t * p;
+        if (nums.some((v, k) => k !== i && k !== j && Math.abs(v - prod) <= Math.max(1, prod * 0.02))) {
+          return { tons: t, price: p, amount: Math.round(prod * 100) / 100 };
+        }
+      }
+    }
+    // 3) 只有两个数：小的当吨数、大的当单价
+    if (nums.length === 2) {
+      const s = nums.slice().sort((x, y) => x - y);
+      if (s[0] < 300 && s[1] >= 300) return { tons: s[0], price: s[1] };
+      if (s[0] < 300) return { tons: s[0], price: null };
+      return { tons: null, price: null };
+    }
+    // 4) 兜底：第一个 <300 的当吨数，最小的 ≥300 当单价
+    const tons = nums.find((v) => v > 0 && v < 300) || null;
+    const price = nums.filter((v) => v >= 300 && v <= 20000).sort((x, y) => x - y)[0] || null;
+    return { tons, price };
+  }
+  // 从剔除车牌/手机号后的文本里找出「客户 / 供货方」名称：
+  // 取首个数字之前、纯中文/字母组成的 2~20 字片段；若没有则取最像名字的片段兜底。
+  // 用于表格型数据（如「辽HJ0953 大连元彦 56.55 2145」），不污染车牌/吨数/单价识别。
+  function parseParty(stripped) {
+    const isName = (w) => /^[\u4e00-\u9fa5A-Za-z·•]{2,20}$/.test(w);
+    const toks = stripped.split(/[\s,，;；、]+/).filter(Boolean);
+    const leading = [];
+    let seenNum = false;
+    for (const tk of toks) {
+      const w = tk.replace(/[。.]/g, '').trim();
+      if (!w) continue;
+      if (/\d/.test(tk)) { seenNum = true; continue; }   // 首个数字之后的文本不再计入
+      if (isName(w) && !seenNum) leading.push(w);
+    }
+    if (leading.length) return leading.join(' ').trim();
+    let best = '';
+    for (const tk of toks) {
+      if (/\d/.test(tk)) continue;
+      const w = tk.replace(/[。.]/g, '').trim();
+      if (isName(w) && w.length > best.length) best = w;
+    }
+    return best;
+  }
+  function parseRow(line) {
+    const plateM = line.match(PLATE_RE);
+    const phoneM = line.match(PHONE_RE);
+    // 先剔除车牌与手机号，否则「吉DC0715」里的 0715 会被当成单价
+    const stripped = line.replace(plateM ? plateM[0] : '\u0000', ' ')
+      .replace(phoneM ? phoneM[0] : '\u0000', ' ');
+    const nums = (stripped.match(/\d+(?:\.\d+)?/g) || [])
+      .map(num)
+      .filter((v) => v != null);
+    const picked = pickTonPrice(nums);
+    return {
+      plate: plateM ? plateM[0] : '',
+      phone: phoneM ? phoneM[0] : '',
+      party: parseParty(stripped),
+      gross: picked.gross || null, tare: picked.tare || null,
+      tons: picked.tons != null ? picked.tons : null,
+      price: picked.price != null ? picked.price : null,
+      amount: picked.amount != null ? picked.amount : (picked.tons && picked.price ? Math.round(picked.tons * picked.price * 100) / 100 : null)
+    };
+  }
+  function parseRows(text) {
+    const out = [];
+    splitLines(text).forEach((line) => {
+      if (!rowLooksTabular(line)) return;
+      const r = parseRow(line);
+      if (r.plate || r.tons || r.price) out.push(r);
+    });
+    return out;
+  }
+
+  /* 主解析：text -> { fields, hit, miss } */
+  function parse(text, kind, opts) {
+    opts = opts || {};
+    const positions = opts.positions || [];
+    const today = opts.today || (window.store && window.store.today && window.store.today())
+      || new Date().toISOString().slice(0, 10);
+    const t = String(text || '').replace(/\s+/g, ' ').trim();
+    const f = {};
+
+    const plateM = t.match(PLATE_RE);
+    if (plateM) f.plate = plateM[0];
+    const phoneM = t.match(PHONE_RE);
+    if (phoneM) f.phone = phoneM[0];
+    const driver = parsePerson(t, kind);
+    if (driver) f.driver = driver;
+    const d = parseDate(t, today);
+    if (d) f.date = d;
+
+    const tons = parseTons(t);
+    if (tons != null) f.tons = tons;
+    let price = parsePrice(t);
+    const amount = parseAmount(t);
+    if (price == null && amount != null && tons) price = Math.round(amount / tons);
+    if (price == null) price = parseBarePrice(t, tons);      // 裸数字兜底（如「28吨 2400」）
+    if (price != null) f.price = price;
+    if (amount != null && price != null) f.amount = Math.round(tons * price * 100) / 100;
+
+    const posId = parsePosition(t, positions);
+    if (posId) f.positionId = posId;
+    const inv = parseInvoice(t);
+    if (inv) f.invoice = inv;
+    const rem = parseRemark(t);
+    if (rem) f.remark = rem;
+
+    if (kind === 'outbound') {
+      const buyer = parseBuyer(t);
+      if (buyer) f.buyer = buyer;
+      const ft = parseFreightPerTon(t);
+      if (ft != null) f.freightPerTon = ft;
+      const fp = parseFreightPayer(t);
+      if (fp) f.freightPayer = fp;
+    } else {
+      const seller = parseSeller(t);
+      if (seller) f.seller = seller;
+    }
+
+    const hit = Object.keys(f).map((k) => ({ key: k, label: LABELS[k] || k, value: f[k] }));
+    return { fields: f, hit };
+  }
+
+  /* ---------- 表单挂载：在 modal body 顶部插入一句话录入区 ---------- */
+  function demoText(kind, opts) {
+    const posName = (opts && opts.positions && opts.positions[0] && opts.positions[0].name) || '1号仓';
+    return kind === 'outbound'
+      ? `XX饲料厂 京A66666 35吨 2680元/吨 运费30 我付 要发票 ${posName}`
+      : `鲁A12345 大连元彦 32.5吨 2560元/吨 ${posName} 要发票`;
+  }
+
+  function style() {
+    if (document.getElementById('si-style')) return;
+    const s = document.createElement('style');
+    s.id = 'si-style';
+    s.textContent = `.si-box{margin-bottom:14px;padding:12px 14px;border:1px dashed var(--primary);border-radius:10px;background:var(--primary-light,#eef4ff)}`
+      + `.si-box .si-title{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13.5px;font-weight:700;color:var(--primary);margin-bottom:8px}`
+      + `.si-box textarea{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-size:13.5px;resize:vertical;background:#fff;line-height:1.6}`
+      + `.si-acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}`
+      + `.si-res{margin-top:8px;font-size:12.5px;color:var(--text-2);line-height:1.8}`
+      + `.si-res .si-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;margin:0 6px 4px 0;border-radius:9px;background:#fff;border:1px solid var(--border);font-size:12px}`
+      + `.si-res .si-chip b{color:var(--text-1);font-weight:700}`
+      + `.si-res .si-warn{color:var(--orange,#d97706)}`
+      + `.si-tip{font-size:12px;color:var(--text-3);margin-top:4px}`
+      + `.si-batch{margin-top:6px;border:1px solid var(--border);border-radius:8px;background:#fff;padding:8px 10px}`
+      + `.si-batch-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12.5px;color:var(--text-2);margin-bottom:6px}`
+      + `.si-batch-head b{color:var(--text);font-weight:700}`
+      + `.si-batch-acts{display:flex;gap:8px}`
+      + `table.si-tbl{width:100%;border-collapse:collapse;font-size:12.5px}`
+      + `table.si-tbl th{text-align:left;font-size:11.5px;font-weight:600;color:var(--text-3);padding:4px 8px;border-bottom:1px solid var(--border)}`
+      + `table.si-tbl td{padding:5px 8px;border-bottom:1px solid var(--border-2);color:var(--text)}`
+      + `table.si-tbl .num{text-align:right;font-variant-numeric:tabular-nums}`
+      + `.si-mono{font-family:ui-monospace,Menlo,Consolas,monospace}`;
+    document.head.appendChild(s);
+  }
+
+  function attach(bodyEl, kind, opts) {
+    if (!bodyEl) return;
+    opts = opts || {};
+    style();
+    const box = document.createElement('div');
+    box.className = 'si-box';
+    box.innerHTML = `
+      <div class="si-title"><span>⚡ 一句话智能录入</span><span style="font-weight:400;font-size:11.5px;color:var(--text-3)">一句话 或 直接从 Excel 复制的整行数据都能识别</span></div>
+      <textarea rows="2" placeholder="一句话：${demoText(kind, opts)}&#10;或表格行：辽HJ0953  大连元彦  56.55  2145（可一次粘多行，自动识别客户/供货方）"></textarea>
+      <div class="si-acts">
+        <button class="btn btn-sm btn-primary" data-a="run">识别并填入</button>
+        <button class="btn btn-sm btn-ghost" data-a="demo">填入示例</button>
+        <button class="btn btn-sm btn-ghost" data-a="clr">清空</button>
+      </div>
+      <div class="si-res"></div>
+      <div class="si-tip">支持两类表格列：①「车牌 客户 净重 单价」（如 辽HJ0953 大连元彦 56.55 2145）②「车牌 毛重 皮重 净重 单价」（毛重−皮重自动校验）；<b>一次粘贴多行可「批量保存」成多条单据</b>，每行客户/供货方自动识别，公共信息（日期/货位/发票等）取下方表单当前值；Ctrl + Enter 快速识别。</div>`;
+    bodyEl.insertBefore(box, bodyEl.firstChild);
+
+    const ta = box.querySelector('textarea');
+    const res = box.querySelector('.si-res');
+    let rows = [], cur = 0;
+
+    function setField(name, val) {
+      const el = bodyEl.querySelector(`[name="${name}"]`);
+      if (!el) return false;
+      el.value = val;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }
+
+    // 表格型：把第 i 行填入表单
+    function applyRow(i) {
+      const r = rows[i];
+      if (!r) return;
+      cur = i;
+      const applied = [];
+      const put = (name, key, val) => {
+        if (val === '' || val == null) return;
+        if (setField(name, val)) applied.push({ key, label: LABELS[key] || key, value: val });
+      };
+      put(kind === 'outbound' ? 'truckNo' : 'plate', 'plate', r.plate);
+      put('phone', 'phone', r.phone);
+      const partyKey = kind === 'outbound' ? 'buyer' : 'seller';
+      put(partyKey, partyKey, r.party);   // 客户/供货方：出库=买家，入库=售粮人
+      put('tons', 'tons', r.tons);
+      put('price', 'price', r.price);
+      // 毛重 / 皮重补记到备注（备注为空时才写，避免覆盖已有内容）
+      if (r.gross && r.tare) {
+        const rm = bodyEl.querySelector('[name="remark"]');
+        if (rm && !String(rm.value || '').trim()) {
+          rm.value = `毛重 ${r.gross}kg，皮重 ${r.tare}kg`;
+          applied.push({ key: 'remark', label: LABELS.remark, value: rm.value });
+        }
+      }
+      const list = rows.length > 1
+        ? `<div>共识别 <b>${rows.length}</b> 条明细，点击任一条填入下方表单：</div><div>`
+        + rows.map((x, k) => `<span class="si-chip" data-row="${k}" style="cursor:pointer${k === cur ? ';border-color:var(--primary);box-shadow:0 0 0 2px rgba(37,99,235,.15)' : ''}">${k + 1}. ${x.plate || '无车牌'} · ${x.tons != null ? x.tons + '吨' : '吨—'} · ${x.price != null ? x.price + '元/吨' : '单价—'}</span>`).join('')
+        + `</div>`
+        : '';
+      const chips = applied.map((a) => `<span class="si-chip">${a.label}：<b>${a.value}</b></span>`).join('');
+      const miss = [];
+      if (!r.plate) miss.push('车牌');
+      if (r.tons == null) miss.push('吨数');
+      if (r.price == null) miss.push('单价');
+      res.innerHTML = list
+        + `<div>第 ${cur + 1} 条已填入：${chips}</div>`
+        + (rows.length > 1 ? `<div style="margin-top:2px"><button class="btn btn-sm btn-ghost" data-a="prev">← 上一条</button> <button class="btn btn-sm btn-ghost" data-a="next">下一条 →</button></div>` : '')
+        + (miss.length ? `<div class="si-warn">第 ${cur + 1} 条未识别到：${miss.join('、')}，请在下方补充。</div>` : '');
+      res.querySelectorAll('[data-row]').forEach((el) => { el.onclick = () => applyRow(+el.dataset.row); });
+      const pv = res.querySelector('[data-a="prev"]'); if (pv) pv.onclick = () => applyRow((cur - 1 + rows.length) % rows.length);
+      const nx = res.querySelector('[data-a="next"]'); if (nx) nx.onclick = () => applyRow((cur + 1) % rows.length);
+    }
+
+    /* ---------- 批量：把多行一次性提交成多条单据 ---------- */
+    // 表单当前值作为「公共信息」；每行只覆盖车牌/吨数/单价/毛重皮重
+    function baseFields() {
+      const base = {};
+      bodyEl.querySelectorAll('input[name],select[name],textarea[name]').forEach((el) => {
+        if (!el.name) return;
+        if (['tons', 'price', 'amountShow', 'amount'].indexOf(el.name) !== -1) return; // 每行不同
+        if (el.name === (kind === 'outbound' ? 'truckNo' : 'plate')) return;           // 每行不同
+        base[el.name] = el.value;
+      });
+      return base;
+    }
+    function buildRecords(list) {
+      const base = baseFields();
+      const plateKey = kind === 'outbound' ? 'truckNo' : 'plate';
+      const partyKey = kind === 'outbound' ? 'buyer' : 'seller';
+      return list.map((r) => {
+        const o = Object.assign({}, base);
+        o[plateKey] = r.plate || '';
+        if (r.phone) o.phone = r.phone;
+        o[partyKey] = r.party || base[partyKey] || '';   // 每行各自的客户/供货方
+        o.tons = r.tons;
+        o.price = r.price;
+        if (r.gross && r.tare) {
+          const wtxt = `毛重 ${r.gross}kg，皮重 ${r.tare}kg`;
+          o.remark = String(base.remark || '').trim() ? `${base.remark}；${wtxt}` : wtxt;
+        }
+        if (kind === 'outbound' && o.freightPerTon != null && o.freightPerTon !== '') {
+          o.freight = Math.round((r.tons || 0) * (+o.freightPerTon || 0) * 100) / 100;
+        }
+        return o;
+      });
+    }
+    function batchPreview(list) {
+      const recs = buildRecords(list);
+      const sumT = recs.reduce((s, r) => s + (+r.tons || 0), 0);
+      const sumA = recs.reduce((s, r) => s + Math.round((+r.tons || 0) * (+r.price || 0) * 100) / 100, 0);
+      const fmtT = (v) => (Math.round(v * 1000) / 1000).toLocaleString('zh-CN');
+      const fmtM = (v) => Math.round(v).toLocaleString('zh-CN');
+      const partyKey = kind === 'outbound' ? 'buyer' : 'seller';
+      const partyLabel = kind === 'outbound' ? '买家' : '供货方/售粮人';
+      const rowsHTML = recs.map((r, i) => `<tr>
+        <td>${i + 1}</td>
+        <td class="si-mono">${r[kind === 'outbound' ? 'truckNo' : 'plate'] || '<span class="si-warn">缺车牌</span>'}</td>
+        <td>${r[partyKey] || '<span class="si-warn">—</span>'}</td>
+        <td class="num">${r.tons != null ? fmtT(r.tons) : '<span class="si-warn">—</span>'}</td>
+        <td class="num">${r.price != null ? r.price : '<span class="si-warn">—</span>'}</td>
+        <td class="num">${r.tons != null && r.price != null ? fmtM(r.tons * r.price) : '—'}</td>
+        <td class="num"><button class="btn-link danger" data-del="${i}">移除</button></td>
+      </tr>`).join('');
+      res.innerHTML = `<div class="si-batch">
+        <div class="si-batch-head">
+          <span>共识别 <b>${recs.length}</b> 条，合计 <b>${fmtT(sumT)}</b> 吨 / <b>¥${fmtM(sumA)}</b></span>
+          <span class="si-batch-acts">
+            <button class="btn btn-sm btn-primary" data-a="save">${recs.length > 1 ? `批量保存 ${recs.length} 条` : '保存此条'}</button>
+            <button class="btn btn-sm btn-ghost" data-a="cancel">取消</button>
+          </span>
+        </div>
+        <table class="si-tbl"><thead><tr><th>#</th><th>${kind === 'outbound' ? '车号' : '车牌'}</th><th>${partyLabel}</th><th class="num">吨数</th><th class="num">单价</th><th class="num">金额</th><th></th></tr></thead><tbody>${rowsHTML}</tbody></table>
+        <div class="si-tip">公共信息（${kind === 'outbound' ? '买家/日期/货位/发票/运费' : '日期/货位/发票/司机'}等）取下方表单当前值；每行的客户/供货方已自动识别，点「移除」可剔除某行。</div>
+      </div>`;
+      res.querySelectorAll('[data-del]').forEach((b) => {
+        b.onclick = () => { rows.splice(+b.dataset.del, 1); if (!rows.length) { res.innerHTML = ''; return; } batchPreview(rows); };
+      });
+      res.querySelector('[data-a="cancel"]').onclick = () => { res.innerHTML = ''; rows = []; };
+      res.querySelector('[data-a="save"]').onclick = async () => {
+        if (!opts.onBatchSave) { toastSafe('当前表单不支持批量保存，请逐条填入', 'warn'); return; }
+        const btn = res.querySelector('[data-a="save"]');
+        btn.disabled = true; btn.textContent = '保存中…';
+        try { await opts.onBatchSave(buildRecords(rows)); }
+        catch (e) { btn.disabled = false; btn.textContent = `批量保存 ${rows.length} 条`; }
+      };
+    }
+    function toastSafe(msg, type) { if (window.ui && window.ui.toast) window.ui.toast(msg, type || 'ok'); }
+
+    function run() {
+      const text = ta.value.trim();
+      if (!text) { res.innerHTML = '<span class="si-warn">请先输入或粘贴一句话</span>'; return; }
+      // ① 表格型数据（从 Excel / 网页表格复制）：多行时进入「批量保存」模式
+      const rws = parseRows(text).filter((r) => r.tons != null || r.price != null || r.plate);
+      if (rws.length > 1) {
+        rows = rws;
+        batchPreview(rows);
+        const one = document.createElement('div');
+        one.style.cssText = 'margin-top:6px';
+        one.innerHTML = `<button class="btn btn-sm btn-ghost" data-a="one">改为逐条填入（可单条微调）</button>`;
+        res.appendChild(one);
+        one.querySelector('[data-a="one"]').onclick = () => applyRow(0);
+        return;
+      }
+      // ② 自然语言一句话；若只有一行表格数据，用它补全自然语言没认出的吨数/单价
+      rows = [];
+      const r = parse(text, kind, opts);
+      if (rws.length === 1) {
+        const row = rws[0];
+        if (r.fields.tons == null && row.tons != null) r.fields.tons = row.tons;
+        if (r.fields.price == null && row.price != null) r.fields.price = row.price;
+        if (!r.fields.plate && row.plate) r.fields.plate = row.plate;
+        if (!r.fields.phone && row.phone) r.fields.phone = row.phone;
+        const pk = kind === 'outbound' ? 'buyer' : 'seller';
+        if (!r.fields[pk] && row.party) r.fields[pk] = row.party;
+        if (row.gross && row.tare && !r.fields.remark) r.fields.remark = `毛重 ${row.gross}kg，皮重 ${row.tare}kg`;
+      }
+      // 车号字段：入库为 plate，出库为 truckNo
+      const applied = [];
+      Object.keys(r.fields).forEach((k) => {
+        const target = k === 'plate' && kind === 'outbound' ? 'truckNo' : k;
+        const v = r.fields[k];
+        if (v === '' || v == null) return;
+        if (k === 'amount') return;             // 金额由表单自动算
+        if (setField(target, v)) applied.push({ key: k, label: LABELS[k] || k, value: v });
+      });
+      // 运费承担方/发票是 select，value 已直接设置
+      if (!applied.length) {
+        res.innerHTML = '<span class="si-warn">没识别出可填的字段，请手动填写或换种说法（如「32.5吨 2560元/吨」）</span>';
+        return;
+      }
+      const chips = applied.map((a) => {
+        let shown = a.value;
+        if (a.key === 'positionId') {
+          const p = (opts.positions || []).find((x) => x.id === a.value);
+          shown = p ? p.name : a.value;
+        }
+        if (a.key === 'invoice') shown = { no: '不要发票', pending: '要发票·未开票', done: '要发票·已开票' }[a.value] || a.value;
+        if (a.key === 'freightPayer') shown = a.value === 'self' ? '我付（计入应收）' : '对方付';
+        return `<span class="si-chip">${a.label}：<b>${shown}</b></span>`;
+      }).join('');
+      const need = kind === 'outbound' ? ['buyer', 'tons', 'price'] : ['plate', 'tons', 'price'];
+      const missing = need.filter((n) => !applied.some((a) => a.key === n));
+      res.innerHTML = `<div>已识别 ${applied.length} 项：${chips}</div>`
+        + (missing.length ? `<div class="si-warn">未识别到：${missing.map((n) => LABELS[n]).join('、')}，请在下方补充。</div>` : '');
+    }
+
+    box.querySelector('[data-a="run"]').onclick = run;
+    box.querySelector('[data-a="demo"]').onclick = () => { ta.value = demoText(kind, opts); ta.focus(); };
+    box.querySelector('[data-a="clr"]').onclick = () => { ta.value = ''; res.innerHTML = ''; };
+    ta.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); run(); } });
+    return box;
+  }
+
+  window.smartInput = { parse, parseRows, parseRow, attach, demoText, LABELS };
+})(window);
