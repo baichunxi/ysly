@@ -786,9 +786,10 @@
         <div class="form-item full"><label>收购货位<span class="req">*</span></label>
           <select name="positionId">${positions.filter((p) => !p.closed || (editing && rec && p.id === rec.positionId)).map((p, i) => `<option value="${p.id}" ${(editing ? rec.positionId === p.id : i === 0) ? 'selected' : ''}>${p.name}（${window.store.varietyOf(p.variety).name}，库存 ${fmt.num(inv[p.id] || 0, 1)} 吨）</option>`).join('')}</select></div>
         ${isFlowEdit ? '' : `
-        <div class="form-item"><label>吨数(吨)<span class="req">*</span></label><input name="tons" type="number" step="0.01" min="0" placeholder="如 30.5" value="${isDirectEdit ? rec.settle.netWeight : ''}"></div>
-        <div class="form-item"><label>单价(元/吨)<span class="req">*</span></label><input name="price" type="number" step="1" min="0" placeholder="如 2560" value="${isDirectEdit ? rec.settle.price : ''}"></div>
-        <div class="form-item"><label>金额(元)</label><input name="amountShow" readonly value="${isDirectEdit ? fmt.num(rec.settle.amount) : ''}"></div>
+        <div class="form-item"><label>录入单位</label><select name="unitMode"><option value="kg" selected>公斤 / 元每公斤（与 Excel 一致）</option><option value="ton">吨 / 元每吨</option></select></div>
+        <div class="form-item"><label class="lb-tons">净重(公斤)<span class="req">*</span></label><input name="tons" type="number" step="1" min="0" placeholder="如 25780" value="${isDirectEdit ? Math.round(rec.settle.netWeight * 1000) : ''}"></div>
+        <div class="form-item"><label class="lb-price">买粮单价(元/公斤)<span class="req">*</span></label><input name="price" type="number" step="0.001" min="0" placeholder="如 1.95" value="${isDirectEdit ? Math.round(rec.settle.price / 1000 * 1000) / 1000 : ''}"></div>
+        <div class="form-item"><label>买粮金额(元)</label><input name="amountShow" readonly value="${isDirectEdit ? fmt.num(rec.settle.amount) : ''}"></div>
         <div class="form-item"><label>发票</label>
           <select name="invoice">
             <option value="no" ${invVal === 'no' ? 'selected' : ''}>不要发票</option>
@@ -805,6 +806,14 @@
         f.querySelector('[data-a="c"]').onclick = () => m.close();
         f.querySelector('[data-a="s"]').onclick = async () => {
           const d = formData(m.body);
+          const uModeEl = m.body.querySelector('[name="unitMode"]');
+          const uMode = uModeEl ? uModeEl.value : 'kg';
+          delete d.unitMode;
+          // 表单按「公斤 / 元每公斤」录入，折算为系统内部「吨 / 元每吨」后入库
+          if (uMode === 'kg' && d.tons && d.price) {
+            d.tons = Math.round((+d.tons / 1000) * 1000) / 1000;
+            d.price = Math.round((+d.price * 1000) * 100) / 100;
+          }
           if (!d.plate) return toast('请输入车牌号', 'warn');
           if (!d.positionId) return toast('请选择目标货位', 'warn');
           try {
@@ -839,16 +848,41 @@
         return f;
       })()
     });
-    // 金额实时计算（吨数 × 单价）
+    // 录入单位切换 + 金额实时计算（公斤×元/公斤 与 吨×元/吨 结果相同）
     if (!isFlowEdit) {
       const tonsInput = m.body.querySelector('[name="tons"]');
       const priceInput = m.body.querySelector('[name="price"]');
       const amountInput = m.body.querySelector('[name="amountShow"]');
+      const unitSel = m.body.querySelector('[name="unitMode"]');
+      const lbTons = m.body.querySelector('.lb-tons');
+      const lbPrice = m.body.querySelector('.lb-price');
       const refresh = () => {
         const tons = +tonsInput.value || 0;
         const price = +priceInput.value || 0;
         if (amountInput) amountInput.value = fmt.num(tons * price);
       };
+      const syncUnit = () => {
+        const kg = unitSel && unitSel.value === 'kg';
+        if (lbTons) lbTons.innerHTML = `${kg ? '净重(公斤)' : '吨数(吨)'}<span class="req">*</span>`;
+        if (lbPrice) lbPrice.innerHTML = `${kg ? '买粮单价(元/公斤)' : '单价(元/吨)'}<span class="req">*</span>`;
+        tonsInput.step = kg ? '1' : '0.01';
+        priceInput.step = kg ? '0.001' : '1';
+        tonsInput.placeholder = kg ? '如 25780' : '如 30.5';
+        priceInput.placeholder = kg ? '如 1.95' : '如 2560';
+      };
+      if (unitSel) unitSel.addEventListener('change', () => {
+        const kg = unitSel.value === 'kg';
+        const w = +tonsInput.value, p = +priceInput.value;
+        if (kg) {
+          if (w > 0) tonsInput.value = Math.round(w * 1000);
+          if (p > 0) priceInput.value = Math.round(p / 1000 * 1000) / 1000;
+        } else {
+          if (w > 0) tonsInput.value = Math.round(w / 1000 * 1000) / 1000;
+          if (p > 0) priceInput.value = Math.round(p * 1000);
+        }
+        syncUnit(); refresh();
+      });
+      syncUnit();
       tonsInput.addEventListener('input', refresh);
       priceInput.addEventListener('input', refresh);
     }
@@ -861,6 +895,7 @@
     if (!isFlowEdit && window.smartInput) {
       window.smartInput.attach(m.body, 'inbound', {
         positions,
+        unitMode: () => { const el = m.body.querySelector('[name="unitMode"]'); return el ? el.value : 'kg'; },
         onBatchSave: async (recs) => {
           const bad = recs.filter((r) => !r.plate || !(+r.tons > 0) || !(+r.price > 0));
           if (bad.length) return toast(`有 ${bad.length} 条缺少车牌/吨数/单价，请先补全`, 'warn');

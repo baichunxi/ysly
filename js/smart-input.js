@@ -505,12 +505,21 @@
         <button class="btn btn-sm btn-ghost" data-a="clr">清空</button>
       </div>
       <div class="si-res"></div>
-      <div class="si-tip">支持三类表格列：①「车牌 客户 净重 单价」（如 辽HJ0953 大连元彦 56.55 2145）②「车牌 毛重 皮重 净重 单价」（毛重−皮重自动校验）③<b>「日期 车牌 净重kg 单价(元/kg) 金额」</b>（带千分位逗号也支持，自动换算成 吨 / 元每吨，并按金额列校验）；<b>一次粘贴多行可「批量保存」成多条单据</b>，每行日期/客户/供货方自动识别，其余公共信息取下方表单当前值；Ctrl + Enter 快速识别。</div>`;
+      <div class="si-tip">支持三类表格列：①「车牌 客户 净重 单价」（吨/元每吨，如 辽HJ0953 大连元彦 56.55 2145）②「车牌 毛重 皮重 净重 单价」（毛重−皮重自动校验）③<b>「日期 车牌 净重（公斤） 买粮单价（元/公斤） 买粮金额」</b>（带表头按列名识别，带千分位逗号也支持，按表单单位填入并核对金额）；<b>一次粘贴多行可「批量保存」成多条单据</b>，每行日期/客户/供货方自动识别，其余公共信息取下方表单当前值；Ctrl + Enter 快速识别。</div>`;
     bodyEl.insertBefore(box, bodyEl.firstChild);
 
     const ta = box.querySelector('textarea');
     const res = box.querySelector('.si-res');
     let rows = [], cur = 0;
+    // 表单录入单位：kg（公斤 / 元每公斤）或 ton（吨 / 元每吨）；内部记录始终是吨 / 元每吨
+    const unitMode = () => (typeof opts.unitMode === 'function' ? opts.unitMode() : opts.unitMode)
+      || (kind === 'outbound' ? 'ton' : 'kg');
+    const lab = (key) => unitMode() === 'kg' && key === 'tons' ? '净重(公斤)'
+      : unitMode() === 'kg' && key === 'price' ? '买粮单价(元/公斤)' : (LABELS[key] || key);
+    const dispWeight = (r) => unitMode() === 'kg'
+      ? (r.kg != null ? r.kg : (r.tons != null ? rnd(r.tons * 1000, 0) : null)) : r.tons;
+    const dispPrice = (r) => unitMode() === 'kg'
+      ? (r.pricePerKg != null ? r.pricePerKg : (r.price != null ? rnd(r.price / 1000, 3) : null)) : r.price;
 
     function setField(name, val) {
       const el = bodyEl.querySelector(`[name="${name}"]`);
@@ -529,18 +538,21 @@
       const applied = [];
       const put = (name, key, val) => {
         if (val === '' || val == null) return;
-        if (setField(name, val)) applied.push({ key, label: LABELS[key] || key, value: val });
+        if (setField(name, val)) applied.push({ key, label: lab(key), value: val });
       };
       put(kind === 'outbound' ? 'truckNo' : 'plate', 'plate', r.plate);
       put('phone', 'phone', r.phone);
       put('date', 'date', r.date);
       const partyKey = kind === 'outbound' ? 'buyer' : 'seller';
       put(partyKey, partyKey, r.party);   // 客户/供货方：出库=买家，入库=售粮人
-      put('tons', 'tons', r.tons);
-      put('price', 'price', r.price);
-      // 以原表单位回显，方便与 Excel 核对（表单里存的仍是 吨 / 元每吨）
-      if (r.kg != null && r.pricePerKg != null) {
-        const fmt = (v) => Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+      put('tons', 'tons', dispWeight(r));
+      put('price', 'price', dispPrice(r));
+      const fmt = (v) => Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+      if (unitMode() === 'kg') {
+        // 表单已按公斤/元每公斤显示，与 Excel 数值一致；仅在回显里补金额便于核对
+        if (r.amount != null) applied.push({ key: 'amount', label: '买粮金额(元)', value: fmt(r.amount) });
+      } else if (r.kg != null && r.pricePerKg != null) {
+        // 吨模式下同时给出原表公斤单价，方便核对
         const it = applied.find((a) => a.key === 'tons');
         const ip = applied.find((a) => a.key === 'price');
         if (it) it.value = `${fmt(r.kg)} 公斤 → ${r.tons} 吨`;
@@ -557,7 +569,7 @@
       }
       const list = rows.length > 1
         ? `<div>共识别 <b>${rows.length}</b> 条明细，点击任一条填入下方表单：</div><div>`
-        + rows.map((x, k) => `<span class="si-chip" data-row="${k}" style="cursor:pointer${k === cur ? ';border-color:var(--primary);box-shadow:0 0 0 2px rgba(37,99,235,.15)' : ''}">${k + 1}. ${x.plate || '无车牌'} · ${x.tons != null ? x.tons + '吨' : '吨—'} · ${x.price != null ? x.price + '元/吨' : '单价—'}</span>`).join('')
+        + rows.map((x, k) => `<span class="si-chip" data-row="${k}" style="cursor:pointer${k === cur ? ';border-color:var(--primary);box-shadow:0 0 0 2px rgba(37,99,235,.15)' : ''}">${k + 1}. ${x.plate || '无车牌'} · ${dispWeight(x) != null ? dispWeight(x) + (unitMode() === 'kg' ? '公斤' : '吨') : '重量—'} · ${dispPrice(x) != null ? dispPrice(x) + (unitMode() === 'kg' ? '元/公斤' : '元/吨') : '单价—'}</span>`).join('')
         + `</div>`
         : '';
       const chips = applied.map((a) => `<span class="si-chip">${a.label}：<b>${a.value}</b></span>`).join('');
@@ -610,31 +622,35 @@
     }
     function batchPreview(list) {
       const recs = buildRecords(list);
+      const isKg = unitMode() === 'kg';
       const sumT = recs.reduce((s, r) => s + (+r.tons || 0), 0);
+      const sumW = isKg ? Math.round(sumT * 1000) : sumT;
       const sumA = recs.reduce((s, r) => s + Math.round((+r.tons || 0) * (+r.price || 0) * 100) / 100, 0);
       const fmtT = (v) => (Math.round(v * 1000) / 1000).toLocaleString('zh-CN');
       const fmtM = (v) => Math.round(v).toLocaleString('zh-CN');
+      const wOf = (r) => isKg ? Math.round((+r.tons || 0) * 1000) : r.tons;
+      const pOf = (r) => isKg ? Math.round((+r.price || 0) / 1000 * 1000) / 1000 : r.price;
       const partyKey = kind === 'outbound' ? 'buyer' : 'seller';
       const partyLabel = kind === 'outbound' ? '买家' : '供货方/售粮人';
       const rowsHTML = recs.map((r, i) => `<tr>
         <td>${i + 1}</td>
         <td class="si-mono">${r[kind === 'outbound' ? 'truckNo' : 'plate'] || '<span class="si-warn">缺车牌</span>'}</td>
         <td>${r[partyKey] || '<span class="si-warn">—</span>'}</td>
-        <td class="num">${r.tons != null ? fmtT(r.tons) : '<span class="si-warn">—</span>'}</td>
-        <td class="num">${r.price != null ? r.price : '<span class="si-warn">—</span>'}</td>
+        <td class="num">${r.tons != null ? fmtT(wOf(r)) : '<span class="si-warn">—</span>'}</td>
+        <td class="num">${r.price != null ? pOf(r) : '<span class="si-warn">—</span>'}</td>
         <td class="num">${r.tons != null && r.price != null ? fmtM(r.tons * r.price) : '—'}</td>
         <td class="num"><button class="btn-link danger" data-del="${i}">移除</button></td>
       </tr>`).join('');
       res.innerHTML = `<div class="si-batch">
         <div class="si-batch-head">
-          <span>共识别 <b>${recs.length}</b> 条，合计 <b>${fmtT(sumT)}</b> 吨 / <b>¥${fmtM(sumA)}</b></span>
+          <span>共识别 <b>${recs.length}</b> 条，合计 <b>${fmtT(sumW)}</b> ${isKg ? '公斤' : '吨'} / <b>¥${fmtM(sumA)}</b></span>
           <span class="si-batch-acts">
             <button class="btn btn-sm btn-primary" data-a="save">${recs.length > 1 ? `批量保存 ${recs.length} 条` : '保存此条'}</button>
             <button class="btn btn-sm btn-ghost" data-a="cancel">取消</button>
           </span>
         </div>
-        <table class="si-tbl"><thead><tr><th>#</th><th>${kind === 'outbound' ? '车号' : '车牌'}</th><th>${partyLabel}</th><th class="num">吨数</th><th class="num">单价(元/吨)</th><th class="num">金额(元)</th><th></th></tr></thead><tbody>${rowsHTML}</tbody></table>
-        <div class="si-tip">${list.some((r) => r.kg) ? '<b>已按表头把「净重(公斤) / 单价(元/公斤)」换算为「吨 / 元每吨」，并与买粮金额核对一致；</b>' : ''}公共信息（货位/发票/司机等）取下方表单当前值，表格带日期列时按行日期；每行的客户/供货方已自动识别，点「移除」可剔除某行。</div>
+        <table class="si-tbl"><thead><tr><th>#</th><th>${kind === 'outbound' ? '车号' : '车牌'}</th><th>${partyLabel}</th><th class="num">${isKg ? '净重(公斤)' : '吨数'}</th><th class="num">${isKg ? '买粮单价(元/公斤)' : '单价(元/吨)'}</th><th class="num">${isKg ? '买粮金额(元)' : '金额(元)'}</th><th></th></tr></thead><tbody>${rowsHTML}</tbody></table>
+        <div class="si-tip">${isKg ? '<b>数值与 Excel 表格一致（公斤 / 元每公斤），保存时系统自动折算成吨入库；</b>' : (list.some((r) => r.kg) ? '<b>已按表头把「净重(公斤) / 单价(元/公斤)」换算为「吨 / 元每吨」，并与买粮金额核对一致；</b>' : '')}公共信息（货位/发票/司机等）取下方表单当前值，表格带日期列时按行日期；每行的客户/供货方已自动识别，点「移除」可剔除某行。</div>
       </div>`;
       res.querySelectorAll('[data-del]').forEach((b) => {
         b.onclick = () => { rows.splice(+b.dataset.del, 1); if (!rows.length) { res.innerHTML = ''; return; } batchPreview(rows); };
@@ -702,10 +718,13 @@
       const applied = [];
       Object.keys(r.fields).forEach((k) => {
         const target = k === 'plate' && kind === 'outbound' ? 'truckNo' : k;
-        const v = r.fields[k];
+        let v = r.fields[k];
         if (v === '' || v == null) return;
         if (k === 'amount') return;             // 金额由表单自动算
-        if (setField(target, v)) applied.push({ key: k, label: LABELS[k] || k, value: v });
+        // 自然语言识别出的吨/元每吨，按表单当前录入单位换算后填入
+        if (unitMode() === 'kg' && k === 'tons') v = Math.round(v * 1000);
+        if (unitMode() === 'kg' && k === 'price') v = Math.round(v / 1000 * 1000) / 1000;
+        if (setField(target, v)) applied.push({ key: k, label: lab(k), value: v });
       });
       // 运费承担方/发票是 select，value 已直接设置
       if (!applied.length) {
