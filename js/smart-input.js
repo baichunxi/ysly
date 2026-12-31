@@ -167,8 +167,47 @@
     if (nums.length < 2) return false;
     return /\t/.test(line) || /[，,]/.test(line) || /\s{2,}/.test(line) || !!line.match(PLATE_RE);
   }
+  // 表格里的日期列：2026-12-31 / 2026/12/31 / 2026年12月31日
+  const DATE_RE = /(?:20)?\d{2}[-/.年]\s*\d{1,2}[-/.月]\s*\d{1,2}\s*日?/;
+  function normDate(s) {
+    const m = String(s || '').match(/(\d{4})[-/.年]\s*(\d{1,2})[-/.月]\s*(\d{1,2})/);
+    return m ? `${m[1]}-${p2(+m[2])}-${p2(+m[3])}` : '';
+  }
+  // 千分位：25,780 → 25780；50,271.00 → 50271.00；1,234,567.89 → 1234567.89
+  const deThousands = (s) => s.replace(/\d{1,3}(?:,\d{3})+(?:\.\d+)?/g, (m) => m.replace(/,/g, ''));
+
+  /* 表格列格式：净重(kg) / 单价(元/kg) / 金额(元)
+   * 例如 25780 1.95 50271 → 25.78 吨 × 1950 元/吨 = 50,271 元
+   * 判定：kg 1000~120000，单价 0.5~5，且 kg × 单价 ≈ 表内金额（误差 ≤ 2 元或 0.2%）
+   * 只有三数乘积可对上才命中，不会误伤原「吨/元每吨」表格（其单价 ≥300）。
+   */
+  function pickKgPrice(nums) {
+    for (let i = 0; i < nums.length; i++) {
+      const kg = nums[i];
+      if (!(kg >= 1000 && kg <= 120000)) continue;
+      for (let j = 0; j < nums.length; j++) {
+        if (i === j) continue;
+        const p = nums[j];
+        if (!(p >= 0.5 && p <= 5)) continue;
+        const prod = kg * p;
+        const hit = nums.some((v, k) => k !== i && k !== j && Math.abs(v - prod) <= Math.max(2, prod * 0.002));
+        if (!hit) continue;
+        return {
+          tons: Math.round(kg) / 1000,               // kg → 吨
+          price: Math.round(p * 1000 * 100) / 100,    // 元/kg → 元/吨
+          amount: Math.round(prod * 100) / 100,
+          kg, pricePerKg: p
+        };
+      }
+    }
+    return null;
+  }
+
   // 从一串数字里定出 吨数 / 单价（可带毛重、皮重、金额）
   function pickTonPrice(nums) {
+    // 0) 「净重kg × 单价(元/kg) ≈ 金额」优先：有金额列可校验，最可靠
+    const kgHit = pickKgPrice(nums);
+    if (kgHit) return kgHit;
     // 1) 毛重 - 皮重 = 净重×1000：如 63650 15400 48.25 2140
     if (nums.length >= 4) {
       for (let a = 0; a < nums.length; a++) {
@@ -234,9 +273,13 @@
   function parseRow(line) {
     const plateM = line.match(PLATE_RE);
     const phoneM = line.match(PHONE_RE);
-    // 先剔除车牌与手机号，否则「吉DC0715」里的 0715 会被当成单价
-    const stripped = line.replace(plateM ? plateM[0] : '\u0000', ' ')
-      .replace(phoneM ? phoneM[0] : '\u0000', ' ');
+    const dateM = line.match(DATE_RE);
+    // 先剔除车牌/手机号/日期，否则「吉DC0715」里的 0715、「2026-12-31」里的 2026/12/31
+    // 都会混进业务数字，导致吨数/单价被猜错
+    let stripped = line.replace(plateM ? plateM[0] : '\u0000', ' ')
+      .replace(phoneM ? phoneM[0] : '\u0000', ' ')
+      .replace(dateM ? dateM[0] : '\u0000', ' ');
+    stripped = deThousands(stripped);   // 25,780 → 25780，50,271.00 → 50271.00
     const nums = (stripped.match(/\d+(?:\.\d+)?/g) || [])
       .map(num)
       .filter((v) => v != null);
@@ -244,8 +287,10 @@
     return {
       plate: plateM ? plateM[0] : '',
       phone: phoneM ? phoneM[0] : '',
+      date: normDate(dateM ? dateM[0] : ''),
       party: parseParty(stripped),
       gross: picked.gross || null, tare: picked.tare || null,
+      kg: picked.kg || null, pricePerKg: picked.pricePerKg || null,
       tons: picked.tons != null ? picked.tons : null,
       price: picked.price != null ? picked.price : null,
       amount: picked.amount != null ? picked.amount : (picked.tons && picked.price ? Math.round(picked.tons * picked.price * 100) / 100 : null)
@@ -359,7 +404,7 @@
         <button class="btn btn-sm btn-ghost" data-a="clr">清空</button>
       </div>
       <div class="si-res"></div>
-      <div class="si-tip">支持两类表格列：①「车牌 客户 净重 单价」（如 辽HJ0953 大连元彦 56.55 2145）②「车牌 毛重 皮重 净重 单价」（毛重−皮重自动校验）；<b>一次粘贴多行可「批量保存」成多条单据</b>，每行客户/供货方自动识别，公共信息（日期/货位/发票等）取下方表单当前值；Ctrl + Enter 快速识别。</div>`;
+      <div class="si-tip">支持三类表格列：①「车牌 客户 净重 单价」（如 辽HJ0953 大连元彦 56.55 2145）②「车牌 毛重 皮重 净重 单价」（毛重−皮重自动校验）③<b>「日期 车牌 净重kg 单价(元/kg) 金额」</b>（带千分位逗号也支持，自动换算成 吨 / 元每吨，并按金额列校验）；<b>一次粘贴多行可「批量保存」成多条单据</b>，每行日期/客户/供货方自动识别，其余公共信息取下方表单当前值；Ctrl + Enter 快速识别。</div>`;
     bodyEl.insertBefore(box, bodyEl.firstChild);
 
     const ta = box.querySelector('textarea');
@@ -387,6 +432,7 @@
       };
       put(kind === 'outbound' ? 'truckNo' : 'plate', 'plate', r.plate);
       put('phone', 'phone', r.phone);
+      put('date', 'date', r.date);
       const partyKey = kind === 'outbound' ? 'buyer' : 'seller';
       put(partyKey, partyKey, r.party);   // 客户/供货方：出库=买家，入库=售粮人
       put('tons', 'tons', r.tons);
@@ -438,6 +484,7 @@
         const o = Object.assign({}, base);
         o[plateKey] = r.plate || '';
         if (r.phone) o.phone = r.phone;
+        if (r.date) o.date = r.date;                 // 表格自带日期列时逐行覆盖
         o[partyKey] = r.party || base[partyKey] || '';   // 每行各自的客户/供货方
         o.tons = r.tons;
         o.price = r.price;
@@ -477,7 +524,7 @@
           </span>
         </div>
         <table class="si-tbl"><thead><tr><th>#</th><th>${kind === 'outbound' ? '车号' : '车牌'}</th><th>${partyLabel}</th><th class="num">吨数</th><th class="num">单价</th><th class="num">金额</th><th></th></tr></thead><tbody>${rowsHTML}</tbody></table>
-        <div class="si-tip">公共信息（${kind === 'outbound' ? '买家/日期/货位/发票/运费' : '日期/货位/发票/司机'}等）取下方表单当前值；每行的客户/供货方已自动识别，点「移除」可剔除某行。</div>
+        <div class="si-tip">${list.some((r) => r.kg) ? '<b>已把表格「净重kg / 单价(元/kg)」换算为「吨 / 元每吨」，并与金额列校验一致；</b>' : ''}公共信息（货位/发票/司机等）取下方表单当前值，表格带日期列时按行日期；每行的客户/供货方已自动识别，点「移除」可剔除某行。</div>
       </div>`;
       res.querySelectorAll('[data-del]').forEach((b) => {
         b.onclick = () => { rows.splice(+b.dataset.del, 1); if (!rows.length) { res.innerHTML = ''; return; } batchPreview(rows); };
