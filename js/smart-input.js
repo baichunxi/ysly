@@ -203,11 +203,34 @@
     return null;
   }
 
+  // 无金额列（或金额有扣杂/折扣对不上）时：同时出现「1000~120000 的公斤数」和「0.5~5 的元/公斤」
+  // 只可能是 净重(kg) + 单价(元/kg)，绝不按兜底把 1.95 当吨数、25780 当单价
+  function pickKgPriceLoose(nums) {
+    for (let i = 0; i < nums.length; i++) {
+      const kg = nums[i];
+      if (!(kg >= 1000 && kg <= 120000)) continue;
+      for (let j = 0; j < nums.length; j++) {
+        if (i === j) continue;
+        const p = nums[j];
+        if (!(p >= 0.5 && p <= 5)) continue;
+        return {
+          tons: Math.round(kg) / 1000,
+          price: Math.round(p * 1000 * 100) / 100,
+          kg, pricePerKg: p
+        };
+      }
+    }
+    return null;
+  }
+
   // 从一串数字里定出 吨数 / 单价（可带毛重、皮重、金额）
   function pickTonPrice(nums) {
     // 0) 「净重kg × 单价(元/kg) ≈ 金额」优先：有金额列可校验，最可靠
     const kgHit = pickKgPrice(nums);
     if (kgHit) return kgHit;
+    // 0.5) 无金额列 / 金额有出入时，按「公斤数 + 元/公斤单价」识别，防止吨数与单价颠倒
+    const kgLoose = pickKgPriceLoose(nums);
+    if (kgLoose) return kgLoose;
     // 1) 毛重 - 皮重 = 净重×1000：如 63650 15400 48.25 2140
     if (nums.length >= 4) {
       for (let a = 0; a < nums.length; a++) {
