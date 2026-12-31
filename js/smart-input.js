@@ -306,6 +306,107 @@
     return out;
   }
 
+  /* ---------- 带表头的表格：按列名定位，按表头单位换算（最可靠） ----------
+   * 例：日期  车牌  净重（公斤）  买粮单价（元/公斤）  买粮金额
+   *     2026-12-31  吉AK9071  25,780  1.95  50,271.00
+   * → 25.78 吨 / 1950 元每吨 / 50,271.00 元
+   */
+  const rnd = (v, d) => Math.round(v * Math.pow(10, d)) / Math.pow(10, d);
+  const cleanNum = (s) => {
+    const m = String(s || '').match(/-?\d[\d,]*(?:\.\d+)?/);
+    return m ? num(deThousands(m[0])) : null;
+  };
+  // 由表头决定分隔符，数据行沿用同一种，避免「25,780」里的千分位逗号被误当列分隔符
+  function detectDelim(line) {
+    if (line.indexOf('\t') !== -1) return '\t';
+    if ((line.match(/[,，]/g) || []).length >= 2) return 'csv';
+    return /\s{2,}/.test(line) ? /\s{2,}/ : /\s+/;
+  }
+  function splitCsv(line, expect) {
+    const out = []; let cur = '', q = false;
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (c === '"') { if (q && line[i + 1] === '"') { cur += '"'; i++; } else q = !q; }
+      else if ((c === ',' || c === '，') && !q) { out.push(cur.trim()); cur = ''; }
+      else cur += c;
+    }
+    out.push(cur.trim());
+    // 未加引号的 CSV 且含千分位（25,780）：列数多于表头时，把「数字,三位数字」还原为千分位
+    if (expect && out.length > expect) {
+      const fixed = String(line).replace(/(\d)[,，](\d{3})(?!\d)/g, '$1\u0001$2');
+      return fixed.split(/[,，]/).map((s) => s.replace(/\u0001/g, ',').trim());
+    }
+    return out;
+  }
+  function splitCells(line, delim, expect) {
+    if (delim === 'csv') return splitCsv(line, expect);
+    return String(line).split(delim).map((s) => s.trim());
+  }
+  function classifyHeader(h) {
+    const s = String(h || '').replace(/\s+/g, '');
+    if (/日期|时间/.test(s)) return 'date';
+    if (/车牌|车号|牌照/.test(s)) return 'plate';
+    if (/电话|手机/.test(s)) return 'phone';
+    if (/毛重/.test(s)) return 'gross';
+    if (/皮重/.test(s)) return 'tare';
+    if (/净重|重量|吨数|数量|重/.test(s)) return 'weight';
+    if (/单价|价格|收购价|销售价|出货价/.test(s)) return 'price';
+    if (/金额|货款|总价|合计/.test(s)) return 'amount';
+    if (/客户|买家|供货方|售粮人|卖家|姓名|单位/.test(s)) return 'party';
+    return '';
+  }
+  function unitFactor(h) {
+    const s = String(h || '');
+    if (/公斤|千克|kg/i.test(s)) return 1000;   // 1 吨 = 1000 公斤
+    if (/斤/.test(s)) return 2000;              // 1 吨 = 2000 斤
+    return 1;                                    // 吨 / 元每吨
+  }
+  function parseHeaderTable(text) {
+    const lines = splitLines(text);
+    let hi = -1, hCells = null, cols = null;
+    let delim = null;
+    for (let i = 0; i < Math.min(lines.length, 5); i++) {
+      const d = detectDelim(lines[i]);
+      const cells = splitCells(lines[i], d);
+      const map = cells.map(classifyHeader);
+      if (map.filter(Boolean).length >= 3 && (map.indexOf('weight') !== -1 || map.indexOf('price') !== -1)) {
+        hi = i; hCells = cells; cols = map; delim = d; break;
+      }
+    }
+    if (hi === -1) return null;
+    const idx = (role) => cols.indexOf(role);
+    const wF = idx('weight') >= 0 ? unitFactor(hCells[idx('weight')]) : 1;
+    const pF = idx('price') >= 0 ? unitFactor(hCells[idx('price')]) : 1;
+    const out = [];
+    for (let i = hi + 1; i < lines.length; i++) {
+      const line = lines[i];
+      if (/合计|总计|小计/.test(line)) continue;
+      const cells = splitCells(line, delim, hCells.length);
+      if (cells.length < 2) continue;
+      const get = (role) => { const k = idx(role); return k >= 0 && cells[k] ? cells[k].trim() : ''; };
+      const plate = get('plate') || (line.match(PLATE_RE) || [''])[0];
+      const date = normDate(get('date'));
+      const phone = get('phone') || (line.match(PHONE_RE) || [''])[0];
+      const w = cleanNum(get('weight'));
+      const p = cleanNum(get('price'));
+      const a = cleanNum(get('amount'));
+      const g = cleanNum(get('gross'));
+      const t = cleanNum(get('tare'));
+      let tons = w != null ? rnd(w / wF, 3) : null;
+      if (tons == null && g != null && t != null) tons = rnd((g - t) / wF, 3);
+      const price = p != null ? rnd(p * pF, 2) : null;
+      if (!plate && tons == null && price == null) continue;
+      out.push({
+        plate, phone, date, party: get('party'),
+        gross: g, tare: t,
+        kg: wF === 1000 ? w : null, pricePerKg: pF === 1000 ? p : null,
+        tons, price,
+        amount: a != null ? a : (tons != null && price != null ? rnd(tons * price, 2) : null)
+      });
+    }
+    return out;
+  }
+
   /* 主解析：text -> { fields, hit, miss } */
   function parse(text, kind, opts) {
     opts = opts || {};
@@ -437,6 +538,15 @@
       put(partyKey, partyKey, r.party);   // 客户/供货方：出库=买家，入库=售粮人
       put('tons', 'tons', r.tons);
       put('price', 'price', r.price);
+      // 以原表单位回显，方便与 Excel 核对（表单里存的仍是 吨 / 元每吨）
+      if (r.kg != null && r.pricePerKg != null) {
+        const fmt = (v) => Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+        const it = applied.find((a) => a.key === 'tons');
+        const ip = applied.find((a) => a.key === 'price');
+        if (it) it.value = `${fmt(r.kg)} 公斤 → ${r.tons} 吨`;
+        if (ip) ip.value = `${r.pricePerKg} 元/公斤 → ${r.price} 元/吨`;
+        if (r.amount != null) applied.push({ key: 'amount', label: LABELS.amount, value: fmt(r.amount) });
+      }
       // 毛重 / 皮重补记到备注（备注为空时才写，避免覆盖已有内容）
       if (r.gross && r.tare) {
         const rm = bodyEl.querySelector('[name="remark"]');
@@ -523,8 +633,8 @@
             <button class="btn btn-sm btn-ghost" data-a="cancel">取消</button>
           </span>
         </div>
-        <table class="si-tbl"><thead><tr><th>#</th><th>${kind === 'outbound' ? '车号' : '车牌'}</th><th>${partyLabel}</th><th class="num">吨数</th><th class="num">单价</th><th class="num">金额</th><th></th></tr></thead><tbody>${rowsHTML}</tbody></table>
-        <div class="si-tip">${list.some((r) => r.kg) ? '<b>已把表格「净重kg / 单价(元/kg)」换算为「吨 / 元每吨」，并与金额列校验一致；</b>' : ''}公共信息（货位/发票/司机等）取下方表单当前值，表格带日期列时按行日期；每行的客户/供货方已自动识别，点「移除」可剔除某行。</div>
+        <table class="si-tbl"><thead><tr><th>#</th><th>${kind === 'outbound' ? '车号' : '车牌'}</th><th>${partyLabel}</th><th class="num">吨数</th><th class="num">单价(元/吨)</th><th class="num">金额(元)</th><th></th></tr></thead><tbody>${rowsHTML}</tbody></table>
+        <div class="si-tip">${list.some((r) => r.kg) ? '<b>已按表头把「净重(公斤) / 单价(元/公斤)」换算为「吨 / 元每吨」，并与买粮金额核对一致；</b>' : ''}公共信息（货位/发票/司机等）取下方表单当前值，表格带日期列时按行日期；每行的客户/供货方已自动识别，点「移除」可剔除某行。</div>
       </div>`;
       res.querySelectorAll('[data-del]').forEach((b) => {
         b.onclick = () => { rows.splice(+b.dataset.del, 1); if (!rows.length) { res.innerHTML = ''; return; } batchPreview(rows); };
@@ -543,7 +653,27 @@
     function run() {
       const text = ta.value.trim();
       if (!text) { res.innerHTML = '<span class="si-warn">请先输入或粘贴一句话</span>'; return; }
-      // ① 表格型数据（从 Excel / 网页表格复制）：多行时进入「批量保存」模式
+      // ① 带表头的表格：按列名定位 + 按表头单位换算，单行/多行都走表格路径
+      const hdr = parseHeaderTable(text);
+      if (hdr && !hdr.length) {
+        res.innerHTML = '<span class="si-warn">只识别到表头，请再粘贴表格的数据行。</span>';
+        return;
+      }
+      if (hdr) {
+        rows = hdr;
+        if (rows.length > 1) {
+          batchPreview(rows);
+          const one = document.createElement('div');
+          one.style.cssText = 'margin-top:6px';
+          one.innerHTML = `<button class="btn btn-sm btn-ghost" data-a="one">改为逐条填入（可单条微调）</button>`;
+          res.appendChild(one);
+          one.querySelector('[data-a="one"]').onclick = () => applyRow(0);
+        } else {
+          applyRow(0);
+        }
+        return;
+      }
+      // ② 无表头的表格行：多行时进入「批量保存」模式
       const rws = parseRows(text).filter((r) => r.tons != null || r.price != null || r.plate);
       if (rws.length > 1) {
         rows = rws;
@@ -555,7 +685,7 @@
         one.querySelector('[data-a="one"]').onclick = () => applyRow(0);
         return;
       }
-      // ② 自然语言一句话；若只有一行表格数据，用它补全自然语言没认出的吨数/单价
+      // ③ 自然语言一句话；若只有一行表格数据，用它补全自然语言没认出的吨数/单价
       rows = [];
       const r = parse(text, kind, opts);
       if (rws.length === 1) {
@@ -605,5 +735,5 @@
     return box;
   }
 
-  window.smartInput = { parse, parseRows, parseRow, attach, demoText, LABELS };
+  window.smartInput = { parse, parseRows, parseRow, parseHeaderTable, attach, demoText, LABELS };
 })(window);
